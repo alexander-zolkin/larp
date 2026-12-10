@@ -1129,7 +1129,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
             }
         }
     } else {
-        match base.opaque.as_deref().filter(|_| take_opaque_rays()).map(pick_heap_variant) {
+        match base.opaque.as_deref().filter(|_| take_opaque_rays()).map(|f| pick_heap_variant(hash, stage, f)) {
             Some(Some(opaque)) => opaque,
             Some(None) => {
                 tracing::warn!(
