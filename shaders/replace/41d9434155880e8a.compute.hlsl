@@ -150,19 +150,65 @@
 #include "view_heap_layout.hlsli"
 
 // Built twice (apps/larp/build.rs): as here, and with LARP_OPAQUE_RAYS defined into nvidia-opaque\, which
-// the layer takes on an NVIDIA adapter (LARP_OPAQUE_RAYS=0 or 1 in the environment decides instead). With
-// it every ray of this program is traced with all geometry opaque: RAY_FLAG_FORCE_OPAQUE, and no
-// FORCE_NON_OPAQUE (the template's and the call's flags are combined, and the two together are not
-// allowed); OPAQUE_RAYS sets the template's, force_opaque the call's. The hardware walk then gives back no
-// triangle candidate, so the candidate loop does not run. Non-opaque candidate walks of this program hung
-// an RTX 4080 (DXGI_ERROR_DEVICE_HUNG, #486). Without it both leave the flags as they are, and the DXIL is
-// the same as before; with it, the same as the build tested on the RTX 4080 (#3813).
+// the layer takes on native Windows with an NVIDIA adapter (LARP_OPAQUE_RAYS in the environment, a switch
+// word, decides instead). Non-opaque candidate walks of this program hung an RTX 4080
+// (DXGI_ERROR_DEVICE_HUNG, #486); opaque ones did not. With it every ray of this program is traced with all
+// geometry opaque: RAY_FLAG_FORCE_OPAQUE, and no FORCE_NON_OPAQUE (the template's and the call's flags are
+// combined, and the two together are not allowed); OPAQUE_RAYS sets the template's, force_opaque the
+// call's. The hardware walk then gives back no triangle candidate, so no candidate body runs. What differs:
+// - every triangle in a ray's mask is an opaque hit, whatever a body would have decided of it: an
+//   alpha-tested or otherwise rejected triangle occludes, and a body's own face or material test is not
+//   made (the flags' culling still is);
+// - what a body keeps without committing (a non-occluding hit's t and id, a pass count and its cap flag)
+//   keeps its value from before the loop; but the walks that keep the nearest front face's t and commit
+//   only back faces get both results back from NEAREST_BACK_FACE below.
+// Without it both macros leave the flags as they are, and the DXIL is the base build's.
 #ifdef LARP_OPAQUE_RAYS
 #define OPAQUE_RAYS(f) (((f) & ~2u) | 1u)
 uint force_opaque(uint f) { return OPAQUE_RAYS(f); }
 #else
 #define OPAQUE_RAYS(f) (f)
 #define force_opaque(f) (f)
+#endif
+
+#ifdef LARP_OPAQUE_RAYS
+// NEAREST_BACK_FACE(q, scene, mask, ray, front_min) follows a walk that keeps the nearest front face's t in
+// front_min (a float's bits, 10000.0 before the walk) and commits only back faces: whether the nearest hit
+// is a back face, and how near the nearest front face before it is. With every ray opaque the walk has
+// committed the nearest triangle of either face instead. When that one is a front face its t is the
+// nearest front face's (the walk sees every front face nearer than the nearest back face), so it joins
+// front_min, and the ray is traced again with front faces culled to commit the nearest back face, as the
+// walk does. When it is a back face both results are already the walk's: no front face is nearer, and
+// front_min keeps 10000.0, as when the walk meets that back face before any front face beyond it. An
+// instance whose triangles are never culled (D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE) can
+// still give a front face: the trace then starts again past it, up to 8 times, and after that commits
+// nothing (an empty mask).
+#define NEAREST_BACK_FACE(q, scene, mask, ray, front_min) \
+    if ((q).CommittedStatus() == COMMITTED_TRIANGLE_HIT && (q).CommittedTriangleFrontFace()) \
+    { \
+        float nbf_front_t = (q).CommittedRayT(); \
+        uint nbf_or = (front_min) | asuint(nbf_front_t); \
+        (front_min) = asuint(((nbf_or & 2147483647u) == 0u) ? asfloat(nbf_or) : min(asfloat(front_min), nbf_front_t)); \
+        RayDesc nbf_ray = (ray); \
+        uint nbf_mask = (mask); \
+        for (uint nbf_pass = 0u; ; nbf_pass++) \
+        { \
+            (q).TraceRayInline((scene), RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, nbf_mask, nbf_ray); \
+            while ((q).Proceed()) \
+            { \
+            } \
+            if (!((q).CommittedStatus() == COMMITTED_TRIANGLE_HIT && (q).CommittedTriangleFrontFace())) \
+            { \
+                break; \
+            } \
+            nbf_ray.TMin = asfloat(asuint((q).CommittedRayT()) + 1u); \
+            if (7u <= nbf_pass || nbf_ray.TMax < nbf_ray.TMin) \
+            { \
+                nbf_mask = 0u; \
+                nbf_ray.TMin = min(nbf_ray.TMin, nbf_ray.TMax); \
+            } \
+        } \
+    }
 #endif
 
 static uint _591;
@@ -7827,6 +7873,10 @@ void comp_main()
                                                         rq.CommitNonOpaqueTriangleHit();
                                                     }
                                                 }
+#ifdef LARP_OPAQUE_RAYS
+                                                // The opaque build: the walk's nearest back face and front-face minimum (NEAREST_BACK_FACE).
+                                                NEAREST_BACK_FACE(rq, scene1, 255u, rq_ray, _12465)
+#endif
                                                 if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
                                                 {
                                                     rq3_hit = true;
